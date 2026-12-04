@@ -9,7 +9,7 @@
 
 - 项目地址：https://github.com/LIghtJUNction/douyin
 - 安装包：https://crates.io/crates/douyin-cli
-- 源码版本：`2026.11.18`
+- 源码版本：`2026.12.4`
 - 开发记录：[docs/rebuild.md](docs/rebuild.md)
 
 > 本项目并非抖音官方产品，与抖音及字节跳动无任何隶属关系。请仅操作自己的账号和已获授权的数据，并遵守相关法律、平台规则和内容版权要求。接口与风控策略可能随时变化，命令存在并不代表所有线上场景都已验收，具体边界见下文。
@@ -36,6 +36,7 @@
 | 原生私信 | 会话创建、票据、消息拉取、文本发送 | 文本发送已实际跑通；其他 IM 流程仍需逐项验收 |
 | 媒体下载 | 视频、图集、封面、标题、直接 CDN URL | 真实 MP4 下载已验收，不向 CDN 发送登录凭据 |
 | OpenAPI | OAuth、资料、评论、官方私信、同源请求 | 本地协议与安全测试通过；依赖真实开放平台应用和权限 |
+| 官方创作者工具 | 扫码授权、作品和创作者管理 | `douyin open` 调用单独安装的官方 CLI |
 | 投稿 | 流式分片上传、预检、仅上传与进度恢复 | 本地 HTTP/CLI 回归通过；真实 OpenAPI 投稿需应用权限及 OAuth |
 | 原生创作者投稿 | Rust HTTP 上传、签名、一次提交与本人回查 | 本地回归通过；新登录及真实账号上传/投稿待验收 |
 | MCP | stdio、回环 Streamable HTTP、事件 Webhook | 真实进程端到端测试通过，含原生只读工具 |
@@ -400,6 +401,20 @@ douyin api request GET /oauth/userinfo/ --param open_id="OPEN_ID"
 ```
 
 通用请求拒绝跨域地址、重定向和敏感请求头覆盖。写操作需要 `--yes` 或交互确认。真实可用范围取决于开放平台应用的审核、scope、账号权限和接口配额。
+
+### 授权账号的作品与关系列表
+
+先在开放平台应用开通相应能力，再用项目内置 OAuth 授权。各命令只需要对应的权限。
+
+```bash
+douyin auth login --scope video.list,data.external.item,following.list,friend.list
+douyin api video-list --count 10
+douyin api video-stats --item-id '作品列表返回的 item_id'
+douyin api following-list --count 10
+douyin api friend-list --count 10
+```
+
+`video-list` 和 `following-list` 使用响应的 `cursor` 继续分页。`friend-list` 使用 `--offset`。`video-stats` 查询近 30 天发布的作品，数据由开放平台按日更新。
 
 ## 投稿
 

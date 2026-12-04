@@ -46,6 +46,16 @@ struct CommentPage {
     sort_type: Option<u8>,
 }
 
+#[derive(Args)]
+struct AccountPage {
+    #[command(flatten)]
+    auth: AuthOptions,
+    #[arg(long, default_value_t = 0)]
+    cursor: u64,
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=20))]
+    count: u32,
+}
+
 #[derive(Subcommand)]
 enum ApiCommand {
     /// 获取官方 client_token
@@ -84,6 +94,27 @@ enum ApiCommand {
     },
     /// 获取官方授权用户信息
     Userinfo(AuthOptions),
+    /// 分页查询授权账号的抖音作品及实时数据
+    VideoList(AccountPage),
+    /// 查询授权账号近 30 天作品的汇总互动数据
+    VideoStats {
+        #[command(flatten)]
+        auth: AuthOptions,
+        /// 作品列表返回的 OpenAPI item_id
+        #[arg(long)]
+        item_id: String,
+    },
+    /// 分页查询授权账号的关注列表
+    FollowingList(AccountPage),
+    /// 分页查询授权账号的双向关注列表
+    FriendList {
+        #[command(flatten)]
+        auth: AuthOptions,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+        count: u32,
+    },
     /// 获取官方视频评论列表
     CommentList(CommentPage),
     /// 获取官方评论回复列表
@@ -164,7 +195,10 @@ enum Scene {
 }
 
 pub fn run(args: ApiArgs) -> Result<(), String> {
-    let client = OpenApiClient::new()?;
+    run_with_client(args, &OpenApiClient::new()?)
+}
+
+fn run_with_client(args: ApiArgs, client: &OpenApiClient) -> Result<(), String> {
     let value = match args.command {
         ApiCommand::ClientToken(app) => client.token(
             "/oauth/client_token/",
@@ -227,9 +261,33 @@ pub fn run(args: ApiArgs) -> Result<(), String> {
             request.params.push(("open_id".into(), id));
             client.request(request)?
         }
-        ApiCommand::CommentList(page) => comment_page(&client, page, None)?,
+        ApiCommand::VideoList(page) => account_page(client, "/video/list/", page)?,
+        ApiCommand::FollowingList(page) => account_page(client, "/following/list/", page)?,
+        ApiCommand::VideoStats { auth, item_id } => {
+            validate_text(&item_id, 1024, false)?;
+            account_get(
+                client,
+                auth,
+                "/data/external/item/base/",
+                vec![("item_id".into(), item_id)],
+            )?
+        }
+        ApiCommand::FriendList {
+            auth,
+            offset,
+            count,
+        } => account_get(
+            client,
+            auth,
+            "/friend/list/",
+            vec![
+                ("offset".into(), offset.to_string()),
+                ("count".into(), count.to_string()),
+            ],
+        )?,
+        ApiCommand::CommentList(page) => comment_page(client, page, None)?,
         ApiCommand::CommentReplies { page, comment_id } => {
-            comment_page(&client, page, Some(comment_id))?
+            comment_page(client, page, Some(comment_id))?
         }
         ApiCommand::CommentReply {
             auth,
@@ -341,6 +399,35 @@ pub fn run(args: ApiArgs) -> Result<(), String> {
         &serde_json::to_string_pretty(&value).map_err(|_| "OpenAPI 结果序列化失败")?,
         None,
     )
+}
+
+fn account_page(client: &OpenApiClient, path: &str, page: AccountPage) -> Result<Value, String> {
+    account_get(
+        client,
+        page.auth,
+        path,
+        vec![
+            ("cursor".into(), page.cursor.to_string()),
+            ("count".into(), page.count.to_string()),
+        ],
+    )
+}
+
+fn account_get(
+    client: &OpenApiClient,
+    auth: AuthOptions,
+    path: &str,
+    mut params: Vec<(String, String)>,
+) -> Result<Value, String> {
+    let (token, open_id) = resolve_auth(auth)?;
+    let mut request = Request::new(Method::GET, path);
+    request.token = Some(&token);
+    params.push(("open_id".into(), open_id));
+    request.params = params;
+    request
+        .headers
+        .insert("content-type".into(), "application/json".into());
+    client.request(request)
 }
 
 fn comment_page(
@@ -464,6 +551,91 @@ pub(crate) fn confirm_write(yes: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct AccountCli {
+        #[command(flatten)]
+        api: ApiArgs,
+    }
+
+    #[derive(Clone, Copy)]
+    struct AccountReadCase {
+        args: &'static [&'static str],
+        path: &'static str,
+        params: &'static [(&'static str, &'static str)],
+    }
+
+    #[test]
+    fn account_read_commands_send_documented_queries_and_token_header() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = url::Url::parse(&format!("http://{}/", server.server_addr())).unwrap();
+        let client = OpenApiClient::with_base(base.clone()).unwrap();
+        let cases = [
+            AccountReadCase {
+                args: &["video-list", "--cursor", "27"],
+                path: "/video/list/",
+                params: &[("cursor", "27"), ("count", "10")],
+            },
+            AccountReadCase {
+                args: &["video-stats", "--item-id", "@ab+/=="],
+                path: "/data/external/item/base/",
+                params: &[("item_id", "@ab+/==")],
+            },
+            AccountReadCase {
+                args: &["following-list", "--count", "3"],
+                path: "/following/list/",
+                params: &[("cursor", "0"), ("count", "3")],
+            },
+            AccountReadCase {
+                args: &["friend-list", "--offset", "9"],
+                path: "/friend/list/",
+                params: &[("offset", "9"), ("count", "5")],
+            },
+        ];
+        let worker = std::thread::spawn(move || {
+            for case in cases {
+                let request = server
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method(), &tiny_http::Method::Get);
+                let url = base.join(request.url()).unwrap();
+                assert_eq!(url.path(), case.path);
+                let mut expected = BTreeMap::from([("open_id", "fixture+id")]);
+                expected.extend(case.params.iter().copied());
+                let actual: BTreeMap<_, _> = url.query_pairs().collect();
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(url.query_pairs().count(), expected.len());
+                for (key, value) in expected {
+                    assert_eq!(actual[key], value);
+                }
+                assert!(request.headers().iter().any(|header| {
+                    header.field.equiv("access-token") && header.value.as_str() == "fixture-token"
+                }));
+                assert!(request.headers().iter().any(|header| {
+                    header.field.equiv("content-type")
+                        && header.value.as_str() == "application/json"
+                }));
+                request
+                    .respond(tiny_http::Response::from_string(
+                        r#"{"data":{"error_code":0}}"#,
+                    ))
+                    .unwrap();
+            }
+        });
+        for case in cases {
+            let cli = AccountCli::try_parse_from(
+                ["douyin-api"]
+                    .into_iter()
+                    .chain(case.args.iter().copied())
+                    .chain(["--token", "fixture-token", "--open-id", "fixture+id"]),
+            )
+            .unwrap();
+            run_with_client(cli.api, &client).unwrap();
+        }
+        worker.join().unwrap();
+    }
     #[test]
     fn message_content_keeps_official_shape_and_validates_unicode() {
         assert_eq!(
