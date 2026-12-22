@@ -52,6 +52,14 @@
 
 ## 安装
 
+### Arch Linux / AUR
+
+Arch Linux 用户可从 AUR 安装 [douyin-cli](https://aur.archlinux.org/packages/douyin-cli)：
+
+```sh
+yay -S douyin-cli
+```
+
 ### 从 crates.io 安装
 
 需要 Rust **1.100 或更高版本**：
