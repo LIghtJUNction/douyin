@@ -198,6 +198,18 @@ douyin -u "合集 ID 或链接" -t mix -l 20 -p ./downloads
 DOUYIN_NATIVE_TRANSPORT=web douyin -t feed -l 20 -p ./downloads
 ```
 
+**搜索可信度与替代路径**：原生搜索可能返回状态成功但关键词无关的推荐流；CLI 会拒绝关键词来源不一致或不可验证的结果，不再将推荐流保存为搜索结果。官方开放平台的视频垂搜需要专门授权，不能将普通账号授权等同于搜索权限。若原生搜索不可用，可从实际可访问的公开索引或人工浏览取得视频链接，显式提交候选清单，只核验作品详情：
+
+```json
+{"keyword":"摄影","source":"public_index","urls":["https://www.douyin.com/video/123"]}
+```
+
+```bash
+douyin -t search -u "摄影" --search-candidates candidates.json --no-download -l 20 -p ./downloads
+```
+
+将示例 ID 替换为真实链接；`source` 可为 `public_index` 或 `manual_browser`。此模式无需调用原生搜索，按数字作品 ID 去重并核验服务端详情，单独输出 `search_candidates_*.json`，明确记录输入来源、尝试/失败和未尝试数量。它不自动确认关键词相关性，不代表已观看视频，不下载媒体，也不会在详情请求受阻时继续请求。
+
 支持的 `-t` 类型：
 
 | 类型 | 用途 |

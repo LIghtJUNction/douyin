@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,6 +38,9 @@ pub struct CrawlArgs {
     output_path: PathBuf,
     #[arg(long)]
     no_download: bool,
+    /// 导入已合法取得的公开索引/人工搜索候选 JSON，仅按作品ID核验，不声称原生搜索成功
+    #[arg(long, value_name = "FILE")]
+    search_candidates: Option<PathBuf>,
     #[arg(long)]
     download_title: bool,
     #[arg(long)]
@@ -55,6 +59,7 @@ impl CrawlArgs {
             || self.limit != 0
             || self.crawl_type != CrawlType::Post
             || self.no_download
+            || self.search_candidates.is_some()
             || self.download_cover
             || self.download_title
             || self.sort_type.is_some()
@@ -65,6 +70,9 @@ impl CrawlArgs {
 }
 
 pub fn run(args: CrawlArgs) -> Result<(), String> {
+    if let Some(path) = &args.search_candidates {
+        return import_search_candidates(&args, path);
+    }
     let client = NativeClient::saved()?;
     let targets = targets(&args.urls)?;
     std::fs::create_dir_all(&args.output_path).map_err(|_| "无法创建采集输出目录")?;
@@ -124,6 +132,115 @@ pub fn run(args: CrawlArgs) -> Result<(), String> {
         Err(format!("{failures} 个目标未完成，已保存的结果保留"))
     } else {
         Ok(())
+    }
+}
+
+/// A separately sourced candidate manifest is never treated as native search results.
+fn parse_search_candidates(input: &str, keyword: &str) -> Result<(String, Vec<String>), String> {
+    let manifest: Value = serde_json::from_str(input).map_err(|_| "候选清单须为 JSON 对象")?;
+    let source = manifest["source"].as_str().ok_or("候选清单缺少 source")?;
+    if !matches!(source, "public_index" | "manual_browser") {
+        return Err("候选来源仅支持 public_index 或 manual_browser".into());
+    }
+    if keyword.trim().is_empty() || manifest["keyword"].as_str() != Some(keyword) {
+        return Err("候选清单 keyword 必须与请求关键词完全一致".into());
+    }
+    let urls = manifest["urls"]
+        .as_array()
+        .ok_or("候选清单缺少 urls 数组")?;
+    if urls.is_empty() || urls.len() > 100 {
+        return Err("每次候选清单必须包含 1..=100 个链接".into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for raw in urls {
+        let url =
+            Url::parse(raw.as_str().ok_or("候选链接必须是字符串")?).map_err(|_| "候选链接无效")?;
+        validate_target_url(&url)?;
+        // Exact video links only; no short-link redirects, note/user/modal targets.
+        let segments: Vec<_> = url.path_segments().ok_or("候选链接缺少路径")?.collect();
+        if !matches!(url.host_str(), Some("www.douyin.com" | "douyin.com"))
+            || segments.len() != 2
+            || segments[0] != "video"
+            || segments[1].is_empty()
+            || segments[1].len() > 32
+            || !segments[1].bytes().all(|b| b.is_ascii_digit())
+            || segments[1].bytes().all(|b| b == b'0')
+        {
+            return Err("候选仅接受抖音官方 /video/数字ID 的 HTTPS 链接".into());
+        }
+        if seen.insert(segments[1].to_owned()) {
+            ids.push(segments[1].to_owned());
+        }
+    }
+    Ok((source.to_owned(), ids))
+}
+
+fn import_search_candidates(args: &CrawlArgs, path: &std::path::Path) -> Result<(), String> {
+    if args.crawl_type != CrawlType::Search
+        || args.urls.len() != 1
+        || !args.no_download
+        || args.download_title
+        || args.download_cover
+        || args.sort_type.is_some()
+        || args.publish_time.is_some()
+        || args.filter_duration.is_some()
+    {
+        return Err("--search-candidates 仅支持 -t search -u 单个关键词 --no-download；不支持原生排序、时间、时长或下载选项".into());
+    }
+    let keyword = &args.urls[0];
+    let input = io::read_input(path.to_str().ok_or("候选文件路径不是 UTF-8")?)?;
+    let (source, mut ids) = parse_search_candidates(&input, keyword)?;
+    let total_unique = ids.len();
+    if args.limit > 0 {
+        ids.truncate(args.limit);
+    }
+    let client = NativeClient::saved()?;
+    std::fs::create_dir_all(&args.output_path).map_err(|_| "无法创建采集输出目录")?;
+    let mut items = Vec::new();
+    let mut failures = Vec::new();
+    let mut attempted = 0;
+    for id in &ids {
+        attempted += 1;
+        match client.aweme(id) {
+            Ok(value) => items.push(value),
+            Err(error) => {
+                // Stop on the first failure rather than continuing through a possible access restriction.
+                failures.push(json!({"id":id,"error":error}));
+                break;
+            }
+        }
+        if attempted < ids.len() {
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    }
+    let data = json!({
+        "target": {"type":"search_candidates","id":keyword},
+        "source":source, "source_claim":"user_supplied_manifest",
+        "native_search":false, "keyword_relevance":"unverified",
+        "unique_candidates":total_unique, "selected":ids.len(), "attempted":attempted,
+        "unattempted":ids.len()-attempted,"items":items,"failures":failures,
+        "complete":failures.is_empty()
+    });
+    let output = args.output_path.join(format!(
+        "search_candidates_{}.json",
+        crate::download::filename(keyword)
+    ));
+    io::write_output(
+        &serde_json::to_string_pretty(&data).map_err(|_| "候选核验结果序列化失败")?,
+        Some(&output),
+    )?;
+    eprintln!(
+        "候选核验：{} 条成功，{} 条失败，{} 条未尝试；仅验证作品 ID，关键词相关性仍待人工核查：{}",
+        items.len(),
+        failures.len(),
+        ids.len() - attempted,
+        output.display()
+    );
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err("候选详情核验未全部完成，已保留成功结果和失败记录".into())
     }
 }
 
@@ -305,15 +422,21 @@ fn fetch(
             }
         }
         if kind == CrawlType::Search {
-            let request_search_id = if search_id.is_empty() {
-                crate::native_auth::request_ticket()?
-            } else {
-                search_id.clone()
-            };
+            let initial = cursor == "0";
+            if !initial && search_id.is_empty() {
+                return Err("搜索续页缺少服务端 search_id，已停止分页".into());
+            }
             params.extend([
-                ("pull_type".into(), "1".into()),
+                ("pull_type".into(), if initial { "0" } else { "1" }.into()),
                 ("search_source".into(), "normal_search".into()),
-                ("search_id".into(), request_search_id),
+                (
+                    "search_id".into(),
+                    if initial {
+                        String::new()
+                    } else {
+                        search_id.clone()
+                    },
+                ),
             ]);
             if let Some(sort) = &args.sort_type {
                 params.push(("sort_type".into(), sort.clone()));
@@ -345,8 +468,11 @@ fn fetch(
                 .ok_or("网页 Feed 批次号无效")?;
             response["max_cursor"] = json!(next.to_string());
         }
-        if let Some(id) = response["log_pb"]["impr_id"].as_str() {
-            search_id = id.to_owned();
+        if kind == CrawlType::Search {
+            search_id = response["log_pb"]["impr_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
         }
         let response_list_key = if kind == CrawlType::Hashtag && response["mix_list"].is_array() {
             "mix_list"
@@ -537,6 +663,39 @@ fn resolve_short_url(mut url: Url) -> Result<Url, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn candidate_manifest_is_explicit_deduplicated_and_never_redirects() {
+        let good = json!({"keyword":"摄影","source":"public_index","urls":[
+            "https://www.douyin.com/video/123",
+            "https://www.douyin.com/video/123?share=1",
+            "https://douyin.com/video/456"
+        ]});
+        assert_eq!(
+            parse_search_candidates(&good.to_string(), "摄影").unwrap(),
+            ("public_index".into(), vec!["123".into(), "456".into()])
+        );
+        assert!(parse_search_candidates(&good.to_string(), "做饭").is_err());
+        for bad in [
+            "https://v.douyin.com/abc",
+            "https://www.douyin.com/note/123",
+            "https://evil.invalid/video/123",
+            "https://www.douyin.com/video/0",
+            "https://www.douyin.com/video/abc",
+            "https://www.douyin.com/user/abc?modal_id=123",
+        ] {
+            let candidate = json!({"keyword":"摄影","source":"manual_browser","urls":[bad]});
+            assert!(parse_search_candidates(&candidate.to_string(), "摄影").is_err());
+        }
+        assert!(parse_search_candidates(&json!({"keyword":"摄影","source":"native","urls":["https://www.douyin.com/video/123"]}).to_string(),"摄影").is_err());
+        assert!(
+            parse_search_candidates(
+                &json!({"keyword":"摄影","source":"public_index","urls":[]}).to_string(),
+                "摄影"
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn validates_target_kind_and_domains_without_network() {
         assert_eq!(

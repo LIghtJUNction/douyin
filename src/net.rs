@@ -15,6 +15,101 @@ use url::{Url, form_urlencoded};
 
 use crate::{auth, store};
 
+// Search may return an unrelated recommendation page with status_code=0.
+// Require explicit query provenance on each returned work before reporting success.
+fn validate_search_response(keyword: &str, response: &Value) -> Result<(), String> {
+    fn normalized(value: &str) -> String {
+        value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    fn evidence(row: &Value) -> Option<String> {
+        let extra = row.get("extra")?;
+        let decoded;
+        let value = if let Some(raw) = extra.as_str() {
+            decoded = serde_json::from_str::<Value>(raw).ok()?;
+            &decoded
+        } else {
+            extra
+        };
+        value
+            .pointer("/search_dual_params/search_query_all")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(normalized)
+    }
+    let wanted = normalized(keyword);
+    let rows = response["aweme_list"]
+        .as_array()
+        .ok_or("搜索响应缺少作品列表，无法验证搜索结果")?;
+    if rows.is_empty() {
+        return Err("搜索响应为空，无法确认关键词搜索成功".into());
+    }
+    let mut works = 0;
+    for row in rows {
+        let item = row
+            .get("aweme_info")
+            .filter(|v| v.is_object())
+            .unwrap_or(row);
+        if item.get("aweme_id").is_none() {
+            continue;
+        }
+        works += 1;
+        let matched = evidence(row);
+        let inner = evidence(item);
+        if matched
+            .iter()
+            .chain(inner.iter())
+            .any(|actual| actual != &wanted)
+        {
+            return Err("搜索返回的关键词与请求不一致，已拒绝无关推荐结果".into());
+        }
+        if matched.is_none() && inner.is_none() {
+            return Err("搜索作品缺少关键词来源证据，无法确认搜索结果".into());
+        }
+    }
+    if works == 0 {
+        return Err("搜索未返回可核验作品".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod search_validation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_unrelated_or_unverifiable_recommendations() {
+        let good =
+            json!({"aweme_id":"1","extra":{"search_dual_params":{"search_query_all":"摄影"}}});
+        let good_string = json!({"aweme_info":{"aweme_id":"2","extra":"{\"search_dual_params\":{\"search_query_all\":\"摄影\"}}"}});
+        assert!(
+            validate_search_response("摄影", &json!({"aweme_list":[good.clone(),good_string]}))
+                .is_ok()
+        );
+        for bad in [
+            json!({"aweme_id":"3","extra":{"search_dual_params":{"search_query_all":"微信"}}}),
+            json!({"aweme_id":"3"}),
+            json!({"aweme_id":"3","extra":"not-json"}),
+        ] {
+            assert!(
+                validate_search_response("摄影", &json!({"aweme_list":[good.clone(),bad]}))
+                    .is_err()
+            );
+        }
+        for empty in [
+            json!({}),
+            json!({"aweme_list":[]}),
+            json!({"aweme_list":[{"ad":true}]}),
+        ] {
+            assert!(validate_search_response("摄影", &empty).is_err());
+        }
+    }
+}
+
 pub struct NativeClient {
     client: Client,
     session: Value,
@@ -81,6 +176,17 @@ impl NativeClient {
     }
 
     pub fn post(&self, path: &str, form: &[(String, String)]) -> Result<Value, String> {
+        if path == "/aweme/v2/search_feed/" {
+            let keyword = form
+                .iter()
+                .find(|(key, _)| key == "keyword")
+                .map(|(_, value)| value.as_str())
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("搜索关键词不能为空")?;
+            let response = self.request_url(Method::POST, native_url(path)?, &[], Some(form))?;
+            validate_search_response(keyword, &response)?;
+            return Ok(response);
+        }
         self.request_url(Method::POST, native_url(path)?, &[], Some(form))
     }
 
@@ -769,11 +875,11 @@ impl NativeClient {
             "/aweme/v2/search_feed/",
             &[
                 ("keyword".into(), keyword.into()),
-                ("pull_type".into(), "1".into()),
+                ("pull_type".into(), "0".into()),
                 ("offset".into(), "0".into()),
                 ("count".into(), count.to_string()),
                 ("search_source".into(), "normal_search".into()),
-                ("search_id".into(), crate::native_auth::request_ticket()?),
+                ("search_id".into(), String::new()),
             ],
         )
     }
